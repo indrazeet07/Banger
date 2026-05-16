@@ -1,24 +1,17 @@
 #!/usr/bin/env python3
 """
-BANGER Server — Flask + yt-dlp backend
-Deploy on Render.com for free cross-device streaming
+BANGER Server — Flask + yt-dlp backend with audio proxy
 """
 
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 import subprocess
+import requests
 import json
 import os
 
 app = Flask(__name__)
 CORS(app)
-
-def check_ytdlp():
-    try:
-        subprocess.run(["yt-dlp", "--version"], capture_output=True, check=True)
-        return True
-    except:
-        return False
 
 
 @app.route("/ping")
@@ -72,27 +65,64 @@ def search():
 
 @app.route("/stream")
 def stream():
+    """Proxy the audio through our server to avoid CORS issues."""
     video_id = request.args.get("id", "").strip()
     if not video_id:
         return jsonify({"error": "No video id"}), 400
 
     try:
+        # Get the direct stream URL from yt-dlp
         cmd = [
             "yt-dlp",
             f"https://youtube.com/watch?v={video_id}",
             "--get-url",
-            "-f", "bestaudio/best",
+            "-f", "bestaudio[ext=m4a]/bestaudio/best",
             "--no-warnings",
             "--quiet",
             "--no-check-certificates"
         ]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         stream_url = result.stdout.strip().split("\n")[0]
+
         if not stream_url:
             return jsonify({"error": "Could not get stream"}), 500
-        return jsonify({"stream_url": stream_url})
+
+        # Proxy the audio through our server
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://www.youtube.com/",
+            "Origin": "https://www.youtube.com",
+        }
+
+        # Forward Range header if browser sends one (for seeking)
+        if "Range" in request.headers:
+            headers["Range"] = request.headers["Range"]
+
+        upstream = requests.get(stream_url, headers=headers, stream=True, timeout=10)
+
+        # Pick correct status code (200 or 206 for range requests)
+        status = upstream.status_code
+
+        def generate():
+            for chunk in upstream.iter_content(chunk_size=8192):
+                if chunk:
+                    yield chunk
+
+        response_headers = {
+            "Content-Type": upstream.headers.get("Content-Type", "audio/mp4"),
+            "Accept-Ranges": "bytes",
+            "Access-Control-Allow-Origin": "*",
+        }
+
+        if "Content-Length" in upstream.headers:
+            response_headers["Content-Length"] = upstream.headers["Content-Length"]
+        if "Content-Range" in upstream.headers:
+            response_headers["Content-Range"] = upstream.headers["Content-Range"]
+
+        return Response(generate(), status=status, headers=response_headers)
+
     except subprocess.TimeoutExpired:
-        return jsonify({"error": "Timed out"}), 500
+        return jsonify({"error": "Timed out getting stream"}), 500
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
